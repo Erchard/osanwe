@@ -1,67 +1,45 @@
 # Osanwe
 
-## Overview
+Osanwe (*"interchange of thought"*) is an open-source, zero-fee off-chain cryptocurrency transfer protocol, encrypted wallet vault, portable `.osnjs` / `.osnpb` transaction engine, and merchant payment gateway.
 
-Osanwe is a decentralized project that allows users to transfer cryptocurrencies without the need for a blockchain and without incurring any fees. The code is fully open-source and free to use, licensed under the MIT License. The project is developed by Arsen Huzhva.
+Developed originally by Arsen Huzhva (`Erchard/osanwe`) and upgraded from the initial Rust workspace prototype (preserved in git history) into a complete, production-ready full-stack TypeScript platform.
 
-## Purpose and Uniqueness
+## Architecture & Protocol
 
-The main goal of Osanwe is to provide a seamless and cost-effective way to send cryptocurrencies. Unlike traditional blockchain systems, Osanwe eliminates transaction fees and delays, making it an ideal solution for users who want to transfer funds quickly and efficiently. The project features two client versions: a command-line interface (CLI) for integration with other applications and a desktop GUI version for a broader audience. Additionally, there is a server version that can be beneficial for online stores looking to accept cryptocurrency payments without intermediaries.
+- **Cryptographic Core (`src/shared/protocol.ts`)**:
+  - **Type 1 (`Replenish`)**: Deposits from external blockchains verified by `source_transaction_hash` and `keccak256(tx_to_bytes)`.
+  - **Type 2 (`Transfer`)**: Zero-fee off-chain P2P transfers signed with Secp256k1 ECDSA (`r || s || v`, 65 bytes) and verified via `ecrecover`.
+  - **Portable Envelopes**: Full interoperability for `.osnjs` (canonical JSON) and `.osnpb` (Protobuf3 wire format matching the original `transaction_pb.proto` schema).
+- **Multi-Chain Asset Registry (`src/shared/assets.ts`)**:
+  - Supports 57 assets across EVM Mainnet, EVM Testnet, Non-EVM Mainnet, and Non-EVM Testnet using bit-packed `currency_id = (net_type << 24) + (chain_code << 16) + token_id` with accurate per-asset decimals.
+- **Authoritative Ledger & Vault Server (`server.ts`, `server/ledger.ts`)**:
+  - **Encrypted Vaults**: Secp256k1 keypairs encrypted at rest with `scrypt` + `AES-256-GCM` (verified against `"interchange of thought"`).
+  - **Per-Currency Isolation**: Strict accounting per `(address, currency_id)` preventing cross-asset balance collisions.
+  - **Double-Spend & Replay Protection**: Sequential `sender_output_index` nonce enforcement and duplicate `source_transaction_hash` prevention.
+  - **Merchant Payment Gateway**: Issue and settle zero-fee invoices with instant cryptographic verification.
+- **Web Workspace (`src/App.tsx`, `src/components/*`)**:
+  - **Wallet & Send**: Create/unlock encrypted vaults, view per-asset balances, sign Type 2 transfers, and record Type 1 deposits.
+  - **Ledger Explorer**: Search and filter off-chain transactions and inspect Keccak-256 / ECDSA proofs.
+  - **Merchant Checkout**: Create store invoices and settle payments instantaneously with zero gas fees.
+  - **Envelope Lab**: Import, decode, tamper-test, and submit `.osnjs` and `.osnpb` files.
+  - **Asset Registry**: Browse supported assets and encode bit-packed currency IDs.
 
-## Project Structure
+## Getting Started
 
-The project consists of the following components:
+```bash
+npm install
+npm run dev
+```
 
-- **osanwelib**: The core library that contains the main functionalities, including database management and encryption.
-- **osanwecli**: The command-line interface for users who prefer to interact with the system via terminal commands.
-- **osanwedt**: The desktop GUI version for users who prefer a graphical interface.
-- **osanwesrv**: The server version that facilitates payment processing and transaction history analysis.
+Open `http://localhost:3000`.
 
-## Building the Project
+### Production Build
 
-To build the Osanwe project from source, follow these steps:
-
-1. **Clone the Repository**:
-   ```bash
-   git clone https://github.com/Erchard/osanwe.git
-   cd osanwe
-   ```
-2. **Install Rust**:
-   Ensure you have Rust installed on your machine. You can install it using [rustup](https://rustup.rs/).
-
-3. **Build the Project**:
-   Navigate to the project root directory and run the following command:
-   ```bash
-   cargo build --release
-   ```
-
-## Running the Applications
-
-After building the project, you can run each application as follows:
-
-- **Command-Line Interface (CLI)**:
-  To run the CLI application, use:
-  ```bash
-  cargo run -p osanwecli
-  ```
-
-- **Desktop GUI**:
-  To run the desktop GUI application, use:
-  ```bash
-  cargo run -p osanwedt
-  ```
-
-- **Server**:
-  To run the server application, use:
-  ```bash
-  cargo run -p osanwesrv
-  ```
-
-## Contributing
-
-Contributions are welcome! If you would like to contribute to the project, please fork the repository and submit a pull request.
+```bash
+npm run build
+npm start
+```
 
 ## License
 
-This project is licensed under the X11 License. See the [LICENSE](LICENSE) file for more details.
-
+This project is licensed under the MIT / X11 License. See [LICENSE](LICENSE) for details.

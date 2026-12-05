@@ -1,0 +1,6 @@
+{
+  "name": "Osanwe",
+  "description": "Zero-fee decentralized off-chain cryptocurrency transfer protocol, encrypted wallet vault, portable .osnjs/.osnpb transaction engine, and merchant payment gateway.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
