@@ -250,21 +250,32 @@ ServiceDiscovery (DHT) -> ServiceRequest -> ServiceQuote + Invoice -> PaymentBun
 
 Такий підхід дозволяє стороннім розробникам запускати нові види фінансових послуг без зміни базового платіжного протоколу Osanwe.
 
-### 8.4. Формальні структури рахунків та деталізованого аудиту
+### 8.4. Формальні структури контактних даних, рахунків та деталізованого аудиту
 
 ```text
+PaymentContactCard {
+    protocol_version:       u16
+    wallet_address:         WalletAddress
+    encryption_key_binding: SignedEncryptionKeyBinding // підписаний власником ключ конфіденційного обміну
+    onetime_spend_pubkey:   Optional<PublicKey>        // одноразовий ключ для підвищеної приватності UTXO
+    valid_until_ms:         u64
+    owner_signature:        Signature
+}
+
 Invoice {
-    protocol_version:     u16
-    invoice_id:           DocumentId        // унікальний хеш інвойсу
-    payee_address:        WalletAddress
-    currency_id:          CurrencyId
-    amount:               U256
-    accepted_gateways:    List<GatewayId>   // порожній список = на розсуд політики гаманця
-    require_full_bundle:  bool              // вимога самодостатнього пакета історії
-    created_at_ms:        u64
-    expires_at_ms:        u64
-    memo:                 Optional<String>
-    payee_signature:      Signature
+    protocol_version:       u16
+    invoice_id:             DocumentId        // унікальний хеш інвойсу
+    payee_address:          WalletAddress
+    encryption_key_binding: Optional<SignedEncryptionKeyBinding>
+    onetime_spend_pubkey:   Optional<PublicKey>
+    currency_id:            CurrencyId
+    amount:                 U256
+    accepted_gateways:      List<GatewayId>   // порожній список = на розсуд політики гаманця
+    require_full_bundle:    bool              // вимога самодостатнього пакета історії
+    created_at_ms:          u64
+    expires_at_ms:          u64
+    memo:                   Optional<String>
+    payee_signature:        Signature
 }
 
 AuditQuote {
@@ -331,63 +342,12 @@ sequenceDiagram
 Критичною умовою запобігання випадковим подвійним витратам при збоях є **атомарна фіксація витрати UTXO та нових документів у локальній БД ДО будь-якої передачі чека отримувачу або в P2P-мережу**:
 
 ```text
-function create_autonomous_payment(wallet, recipient_address, currency_id, target_amount, invoice_opt):
-    if invoice_opt != null:
-        assert verify_signature(invoice_opt) == true
-        assert now_ms() <= invoice_opt.expires_at_ms
-        allowed_gateways = invoice_opt.accepted_gateways
-    else:
-        allowed_gateways = wallet.default_accepted_gateways(currency_id)
-
+function create_autonomous_payment(wallet, recipient_target, currency_id, target_amount, invoice_opt):
     db_tx = wallet.local_db.begin_serializable_tx()
     try:
-        selected_utxos = db_tx.select_spendable_utxos(currency_id, allowed_gateways, target_amount)
-        assert sum(selected_utxos) >= target_amount
-
-        // Групування строго за issuer_gateway_id, щоб не змішувати зобов'язання різних шлюзів
-        grouped_inputs = group_by(selected_utxos, u -> u.issuer_gateway_id)
-        documents = []
-        change_utxos = []
-        public_spend_proofs = []
-        remaining_needed = target_amount
-
-        for (gateway_id, inputs) in grouped_inputs:
-            allocated = min(sum(inputs), remaining_needed)
-            if allocated == 0:
-                continue
-            remaining_needed -= allocated
-            change = sum(inputs) - allocated
-
-            tx = build_transition(
-                currency_id = currency_id,
-                issuer_gateway_id = gateway_id,
-                inputs = inputs,
-                outputs = [
-                    output(recipient_address, allocated, invoice_id = invoice_opt?.invoice_id),
-                    if change > 0 then output(wallet.own_address, change)
-                ]
-            )
-            signed_doc = wallet.sign_document(tx)
-            spend_proof = wallet.sign_public_spend_proof(inputs, signed_doc.id)
-
-            documents.append(encrypt_for_recipient_and_archive(signed_doc, recipient_address))
-            if change > 0:
-                change_utxos.append(signed_doc.change_output())
-            public_spend_proofs.append(spend_proof)
-
-        bundle = PaymentBundle(
-            documents = documents,
-            provenance_graph = db_tx.collect_required_ancestors(selected_utxos),
-            network_fee = 0
+        (bundle, _delivery_id) = build_and_commit_payment_in_tx(
+            wallet, db_tx, recipient_target, currency_id, target_amount, invoice_opt
         )
-
-        // Атомарна фіксація стану ДО виходу даних за межі пристрою
-        db_tx.mark_utxos_spent(selected_utxos, by_bundle = bundle.id)
-        db_tx.insert_utxos(change_utxos)
-        db_tx.save_payment_bundle(bundle)
-        db_tx.cache_public_spend_proofs(public_spend_proofs)
-        db_tx.enqueue_delivery_task(recipient_address, bundle)
-        db_tx.enqueue_outbox_announcements(to_compact_announcements(public_spend_proofs))
         db_tx.commit()
     catch err:
         db_tx.rollback()
@@ -399,45 +359,137 @@ function create_autonomous_payment(wallet, recipient_address, currency_id, targe
     return bundle
 
 
+function build_and_commit_payment_in_tx(wallet, db_tx, recipient_target, currency_id, target_amount, invoice_opt):
+    recipient_address = resolve_wallet_address(recipient_target) // WalletAddress, Invoice або PaymentContactCard
+    if invoice_opt != null:
+        assert verify_signature(invoice_opt) == true
+        assert now_ms() <= invoice_opt.expires_at_ms
+        allowed_gateways = invoice_opt.accepted_gateways
+    else:
+        allowed_gateways = wallet.default_accepted_gateways(currency_id)
+
+    selected_utxos = db_tx.select_spendable_utxos(currency_id, allowed_gateways, target_amount)
+    assert sum(selected_utxos) >= target_amount
+
+    // Групування строго за issuer_gateway_id, щоб не змішувати зобов'язання різних шлюзів
+    grouped_inputs = group_by(selected_utxos, u -> u.issuer_gateway_id)
+    documents = []
+    change_utxos = []
+    public_spend_proofs = []
+    actually_spent_utxos = []
+    remaining_needed = target_amount
+
+    for (gateway_id, inputs) in grouped_inputs:
+        allocated = min(sum(inputs), remaining_needed)
+        if allocated == 0:
+            continue
+        remaining_needed -= allocated
+        change = sum(inputs) - allocated
+
+        tx = build_transition(
+            currency_id = currency_id,
+            issuer_gateway_id = gateway_id,
+            inputs = inputs,
+            outputs = [
+                output(recipient_address, allocated, invoice_id = invoice_opt?.invoice_id),
+                if change > 0 then output(wallet.own_address, change)
+            ]
+        )
+        signed_doc = wallet.sign_document(tx)
+        spend_proof = wallet.sign_public_spend_proof(inputs, signed_doc.id)
+
+        // Шифрування через ключ із PaymentContactCard/Invoice/кешу або офлайн-режим (див. POST_QUANTUM_PLAN.md)
+        documents.append(package_for_recipient(signed_doc, recipient_target))
+        if change > 0:
+            change_utxos.append(signed_doc.change_output())
+        public_spend_proofs.append(spend_proof)
+        actually_spent_utxos.extend(inputs)
+
+    assert remaining_needed == 0
+
+    bundle = PaymentBundle(
+        documents = documents,
+        provenance_graph = db_tx.collect_required_ancestors(actually_spent_utxos),
+        network_fee = 0
+    )
+
+    // Позначаємо витраченими ВИКЛЮЧНО ті UTXO, які фактично увійшли до підписаних документів
+    db_tx.mark_utxos_spent(actually_spent_utxos, by_bundle = bundle.id)
+    db_tx.insert_utxos(change_utxos)
+    db_tx.save_payment_bundle(bundle)
+    db_tx.cache_public_spend_proofs(public_spend_proofs)
+    delivery_id = db_tx.enqueue_delivery_task(recipient_address, bundle)
+    db_tx.enqueue_outbox_announcements(to_compact_announcements(public_spend_proofs))
+
+    return (bundle, delivery_id)
+
+
 function request_paid_audit(wallet, target_payment_id, validator_peer, audit_scope):
+    // 1. Відновлення вже оплаченого замовлення при збої між оплатою та отриманням звіту
+    existing = wallet.local_db.find_active_audit_order(target_payment_id, validator_peer, audit_scope)
+    if existing != null:
+        if existing.report != null:
+            return existing.report
+        report = p2p_request_idempotent(validator_peer, existing.audit_request)
+        return finalize_audit_order(wallet, existing, report)
+
     quote = p2p_request(validator_peer, GetAuditQuote(target_payment_id, audit_scope))
     assert verify_signature(quote) == true
     assert quote.target_payment_id == target_payment_id
     assert quote.target_scope == audit_scope
     assert now_ms() <= quote.valid_until_ms
 
-    // Оплата аудиту виконується тим самим атомарним безкомісійним механізмом
-    fee_payment = create_autonomous_payment(
-        wallet = wallet,
-        recipient_address = quote.service_fee_invoice.payee_address,
-        currency_id = quote.service_fee_invoice.currency_id,
-        target_amount = quote.service_fee_invoice.amount,
-        invoice_opt = quote.service_fee_invoice
-    )
+    // 2. Оплата і запит аудиту фіксуються в ОДНІЙ атомарній транзакції локальної БД
+    db_tx = wallet.local_db.begin_serializable_tx()
+    try:
+        (fee_payment, _deliv) = build_and_commit_payment_in_tx(
+            wallet = wallet,
+            db_tx = db_tx,
+            recipient_target = quote.service_fee_invoice,
+            currency_id = quote.service_fee_invoice.currency_id,
+            target_amount = quote.service_fee_invoice.amount,
+            invoice_opt = quote.service_fee_invoice
+        )
 
-    disclosure = build_selective_disclosure(
-        payment_id = target_payment_id,
-        include_ancestors = (audit_scope == FULL_UNFINALIZED_GRAPH),
-        encrypt_for = quote.validator_address
-    )
-    expected_commitment = compute_digest(disclosure)
+        disclosure = build_selective_disclosure(
+            payment_id = target_payment_id,
+            include_ancestors = (audit_scope == FULL_UNFINALIZED_GRAPH),
+            encrypt_for = quote.validator_address
+        )
+        expected_commitment = compute_digest(disclosure)
 
-    req = AuditRequest(
-        request_id = deterministic_request_id(quote.quote_id, target_payment_id),
-        quote_id = quote.quote_id,
-        target_payment_id = target_payment_id,
-        disclosure_package = disclosure,
-        disclosure_commitment = expected_commitment,
-        fee_payment = fee_payment
-    )
+        req = AuditRequest(
+            request_id = deterministic_request_id(quote.quote_id, target_payment_id),
+            quote_id = quote.quote_id,
+            target_payment_id = target_payment_id,
+            disclosure_package = disclosure,
+            disclosure_commitment = expected_commitment,
+            fee_payment = fee_payment
+        )
 
-    // Ідемпотентні повтори того самого req при мережевих збоях
-    report = p2p_request_idempotent(validator_peer, req)
-    assert verify_signature(report, expected_signer = quote.validator_address) == true
-    assert report.quote_id == quote.quote_id
-    assert report.target_payment_id == target_payment_id
-    assert report.validator_address == quote.validator_address
-    assert report.disclosure_commitment == expected_commitment
+        order = db_tx.save_audit_order(
+            quote = quote,
+            audit_request = req,
+            fee_payment_id = fee_payment.id,
+            status = "PAID_PENDING_REPORT"
+        )
+        db_tx.commit()
+    catch err:
+        db_tx.rollback()
+        throw err
+
+    dispatch_pending_deliveries_and_outbox(wallet)
+    report = p2p_request_idempotent(validator_peer, order.audit_request)
+    return finalize_audit_order(wallet, order, report)
+
+
+function finalize_audit_order(wallet, order, report):
+    assert verify_signature(report, expected_signer = order.quote.validator_address) == true
+    assert report.quote_id == order.quote.quote_id
+    assert report.target_payment_id == order.audit_request.target_payment_id
+    assert report.validator_address == order.quote.validator_address
+    assert report.disclosure_commitment == order.audit_request.disclosure_commitment
+    wallet.local_db.complete_audit_order(order.id, report)
     return report
 ```
 
