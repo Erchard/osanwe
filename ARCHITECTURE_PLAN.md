@@ -253,29 +253,35 @@ PaymentTrustAssessment {
     payment_id:                 DocumentId
     trust_tier:                 TrustTier
     trust_state:                PaymentTrustState
+    last_network_check_ms:      u64              // актуальність останньої перевірки мережевих даних
     unfinalized_graph_depth:    u32              // максимальна глибина кроків від емісії / контрольної точки
     missing_proofs_count:       u32              // кількість відсутніх попередніх документів
-    independent_audits_clean:   u32              // кількість унікальних валідаторів із вердиктом CLEAN
+    issuer_status_summaries:    List<{
+                                    issuer_gateway_id: GatewayId
+                                    known_operational: bool
+                                    reserve_audit_ref: Optional<DocumentId>
+                                }>
+    independent_audits_clean:   u32              // кількість унікальних ключів валідаторів із вердиктом CLEAN
     audits_with_warnings:       u32              // звіти з INCOMPLETE_HISTORY або розбіжностями
     guaranteed_ratio_bps:       u16              // частка суми пакета (0..10000), покрита повними гарантіями
     finalized_ratio_bps:        u16              // частка суми пакета (0..10000), остаточно підтверджена шлюзами
-    explicit_risk_factors:      List<RiskReason> // прозорий перелік залишкових ризиків без магічних оцінок
+    explicit_risk_factors:      List<RiskReason> // конкретні встановлені факти (без синтетичних % на кшталт 97.8%)
     recommended_next_action:    Optional<ActionType>
 }
 ```
 
-#### Прогресивна оцінка довіри (`Progressive Trust Disclosure`)
-Щоб не змушувати користувача розбиратися в графі UTXO під час звичайних платежів, але водночас дозволяти точно оцінити ризик за потреби:
-1. **За замовчуванням** платіж приймається та відображається в балансі локально без обов’язкових запитів до валідаторів.
-2. **За запитом користувача або перевищенні налаштованого локального порогу** клієнт детерміновано обчислює `PaymentTrustAssessment`, окремо враховуючи частки кожного `issuer_gateway_id` у складі `PaymentBundle` (щоб часткова остаточність одного шлюзу не приховувала незатверджений залишок іншого).
-3. **За потреби високої впевненості без централізованого посередника** клієнт може ініціювати незалежний **мульти-аудит** ($k$ валідаторів різних операторів), замовити гарантію покриття графа або ініціювати остаточну фіксацію у відповідному шлюзі-емітенті.
+#### Багаторівнева прогресивна оцінка довіри (`Progressive Trust Disclosure`)
+Довіра до платежу розглядається як **багатовимірна характеристика, що змінюється з часом при незмінному підписаному документі** (охоплює криптографічну справжність, право розпорядження, походження до емісії, фінансову коректність, конфлікти, повноту й актуальність інформації, надійність емітента, незалежний аудит, фінансове забезпечення та остаточність):
+1. **Автоматична безкоштовна перевірка передусім:** гаманець автоматично дозавантажує доступні публічні докази витрат і конфліктів у P2P-мережі (`0` протокольних комісій), не змушуючи користувача платити за те, що система може перевірити самостійно.
+2. **Тільки встановлені факти без вигаданої імовірності:** клієнт детерміновано формує `PaymentTrustAssessment`, окремо враховуючи частки кожного `issuer_gateway_id` у `PaymentBundle`, і **не показує штучних відсоткових балів на кшталт `97,8%`** без статистично обґрунтованої методики.
+3. **Колективний аудит і чесне Sybil-обмеження:** для важливих угод клієнт може опитати $k$ валідаторів різних операторів (зі зняттям звітів про повноту та докази), але протокол чесно попереджає, що **навіть $k$ позитивних аудитів не гарантують відсутності прихованої подвійної витрати, а $k$ вузлів не обов’язково належать $k$ незалежним організаціям**.
 
 ```mermaid
 flowchart TD
     A["Локальне отримання чека / PaymentBundle"] --> B["Автономна перевірка підписів, сум і відомих конфліктів"]
     B --> C{"Звичайний платіж чи підвищений ризик?"}
     C -- "Звичайний" --> D["Локальне зарахування без зовнішніх запитів"]
-    C -- "Підвищений ризик" --> E["Оцінка PaymentTrustAssessment + P2P-дозавантаження графа"]
+    C -- "Підвищений ризик" --> E["Безкоштовна P2P-звірка + PaymentTrustAssessment"]
     E --> F["Крок 1: Платний аудит (1 або k незалежних валідаторів)"]
     F --> G["Крок 2: Опціональна гарантія покриття незатвердженого графа"]
     G --> H["Крок 3: Остаточне погашення / контрольна точка у шлюзі-емітенті"]
@@ -616,8 +622,14 @@ function finalize_audit_order(wallet, order, report):
     return report
 
 
-function evaluate_payment_trust(wallet, payment_bundle, min_independent_auditors):
+function evaluate_payment_trust(wallet, payment_bundle, min_independent_auditors, freshness_ttl_ms):
+    // Гаманець спочатку безкоштовно використовує локальні та доступні P2P-дані
+    if now_ms() - wallet.last_network_check_ms(payment_bundle.id) > freshness_ttl_ms and wallet.p2p_online():
+        refresh_free_p2p_proofs_and_conflicts(wallet, payment_bundle)
+
     state = wallet.compute_payment_trust_state(payment_bundle)
+    checked_at = wallet.last_network_check_ms(payment_bundle.id)
+    issuer_summaries = wallet.inspect_issuer_statuses(payment_bundle)
     risks = []
 
     conflict_reports = filter(state.audit_reports, r -> r.verdict == CONFLICT_DETECTED or length(r.conflicts_found) > 0)
@@ -626,6 +638,8 @@ function evaluate_payment_trust(wallet, payment_bundle, min_independent_auditors
             payment_id = payment_bundle.id,
             trust_tier = LOCAL_INVALID_OR_CONFLICTED,
             trust_state = state,
+            last_network_check_ms = checked_at,
+            issuer_status_summaries = issuer_summaries,
             explicit_risk_factors = derive_conflict_or_invalidity_reasons(state, conflict_reports),
             recommended_next_action = REJECT_OR_DISPUTE
         )
@@ -634,6 +648,8 @@ function evaluate_payment_trust(wallet, payment_bundle, min_independent_auditors
     depth = max_unfinalized_depth(wallet.local_db, payment_bundle)
     if depth > wallet.policy.recommended_checkpoint_depth:
         risks.append(DEEP_UNFINALIZED_GRAPH(depth))
+    if now_ms() - checked_at > freshness_ttl_ms:
+        risks.append(STALE_NETWORK_VIEW(checked_at))
 
     if state.local_validation == INCOMPLETE or missing_count > 0:
         risks.append(MISSING_PROVENANCE_LINKS(missing_count))
@@ -641,8 +657,10 @@ function evaluate_payment_trust(wallet, payment_bundle, min_independent_auditors
             payment_id = payment_bundle.id,
             trust_tier = LOCAL_INCOMPLETE_HISTORY,
             trust_state = state,
+            last_network_check_ms = checked_at,
             unfinalized_graph_depth = depth,
             missing_proofs_count = missing_count,
+            issuer_status_summaries = issuer_summaries,
             explicit_risk_factors = risks,
             recommended_next_action = FETCH_P2P_PROOFS
         )
@@ -654,8 +672,10 @@ function evaluate_payment_trust(wallet, payment_bundle, min_independent_auditors
             payment_id = payment_bundle.id,
             trust_tier = ISSUER_FINALIZED,
             trust_state = state,
+            last_network_check_ms = checked_at,
             unfinalized_graph_depth = 0,
             missing_proofs_count = 0,
+            issuer_status_summaries = issuer_summaries,
             finalized_ratio_bps = 10000,
             explicit_risk_factors = [],
             recommended_next_action = null
@@ -679,6 +699,7 @@ function evaluate_payment_trust(wallet, payment_bundle, min_independent_auditors
         next_action = FINALIZE_AT_GATEWAY
     elif length(clean_validators) >= min_independent_auditors and warning_count == 0:
         tier = AUDITED_MULTI_INDEPENDENT
+        risks.append(RESIDUAL_UNPUBLISHED_OR_CORRELATED_OPERATOR_RISK)
         next_action = BUY_GUARANTEE
     elif length(clean_validators) >= 1 and length(protocol_err_audits) == 0:
         tier = AUDITED_SINGLE
@@ -693,8 +714,10 @@ function evaluate_payment_trust(wallet, payment_bundle, min_independent_auditors
         payment_id = payment_bundle.id,
         trust_tier = tier,
         trust_state = state,
+        last_network_check_ms = checked_at,
         unfinalized_graph_depth = depth,
         missing_proofs_count = 0,
+        issuer_status_summaries = issuer_summaries,
         independent_audits_clean = length(clean_validators),
         audits_with_warnings = warning_count,
         guaranteed_ratio_bps = guaranteed_bps,
@@ -728,7 +751,14 @@ Wallet
 
 ---
 
-## 9. Межі відповідальності архітектурних компонентів
+## 9. Архітектурні контури та межі відповідальності компонентів
+
+Система розділяється на **п’ять функціональних контурів**, із яких лише перший є повністю автономним і обов’язковим:
+1. **Автономний платіжний контур** — гаманець, баланси, перекази, рахунки та локальна перевірка.
+2. **Децентралізований інформаційний контур** — `DHT`, `GossipSub`, поширення доказів витрат і конфліктів, реплікація фінансової історії.
+3. **Контур оцінювання довіри** — незалежні валідатори, платний аудит, порівняння аудиторських звітів і репутація постачальників (валідатори конкурують за повнотою історії, оперативністю, покриттям валют, глибиною перевірки, репутацією, доказовістю звітів та ціною).
+4. **Контур фінансового гарантування** — незалежні гаранти, фінансові застави та компенсація збитків.
+5. **Контур взаємодії із зовнішніми фінансами** — фінансові шлюзи, емісія, погашення й остаточне підтвердження.
 
 Жоден компонент не повинен перебирати на себе повноваження іншого рівня:
 
