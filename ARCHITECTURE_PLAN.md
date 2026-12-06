@@ -239,21 +239,53 @@ WalletCurrencySummary {
                           }>
 }
 
-TrustTier = enum {
-    LOCAL_INVALID_OR_CONFLICTED, // порушення правил протоколу, виявлений конфлікт або відхилення шлюзом
-    LOCAL_INCOMPLETE_HISTORY,    // відсутня частина ланок FinancialProofs до емісії/контрольної точки
-    LOCAL_VALID_UNOBSERVED,      // локально валідно, без зовнішньої перевірки мережею чи валідаторами
-    AUDITED_SINGLE,              // CLEAN_IN_OBSERVED_GRAPH від 1 валідатора без критичних попереджень
-    AUDITED_MULTI_INDEPENDENT,   // узгоджені незалежні AuditReport від >= k різних валідаторів
-    ECONOMICALLY_GUARANTEED,     // чинна гарантія покриває весь незатверджений граф до повної суми пакета
-    ISSUER_FINALIZED             // усі складники PaymentBundle мають finality_status == FINALIZED
+TrustDimensions {
+    crypto_validity:            enum { VALID, PARTIALLY_VERIFIED, INVALID }
+    provenance_completeness:    enum { COMPLETE, INCOMPLETE }
+    network_observability:      enum { NOT_CHECKED, CHECKED, STALE }
+    conflict_state:             enum { NONE_DETECTED, DETECTED, RESOLVED_FINAL }
+    audit_status:               enum { NONE, SINGLE, MULTIPLE }
+    guarantee_coverage:         enum { NONE, PARTIAL, FULL }
+    finality_status:            enum { NONE, PARTIAL, FULL }
+    issuer_reliability:         enum { UNKNOWN, OPERATIONAL, DEGRADED_OR_DEFAULTED }
+}
+
+AuditAggregation {
+    total_reports_count:             u32 // загальна кількість отриманих звітів
+    distinct_crypto_identities:      u32 // кількість різних ключів валідаторів
+    verified_independent_operators:  u32 // кількість підтверджено незалежних організацій-операторів
+    fresh_full_clean_reports:        u32 // актуальні й повні звіти CLEAN без missing_documents
+    outdated_or_shallow_reports:     u32 // застарілі чи поверхневі звіти (не замінюють повного)
+    divergent_or_error_reports:      u32 // звіти з INCOMPLETE_HISTORY, PROTOCOL_ERROR або розбіжностями
+}
+
+ActionType = enum {
+    NONE,
+    FETCH_P2P_PROOFS,
+    REFRESH_NETWORK_INFORMATION,
+    ORDER_SINGLE_AUDIT,
+    ORDER_MULTI_AUDIT,
+    BUY_GUARANTEE,
+    FINALIZE_AT_GATEWAY,
+    REJECT_OR_DISPUTE
+}
+
+// Похідна категорія виключно для спрощеного відображення; НЕ використовується для фінансових рішень
+DerivedTrustSummary = enum {
+    CONFLICTED_OR_INVALID,
+    INCOMPLETE_LOCAL,
+    LOCAL_UNSYNCED,
+    NETWORK_CHECKED,
+    AUDITED,
+    GUARANTEED,
+    ISSUER_FINALIZED
 }
 
 PaymentTrustAssessment {
     payment_id:                 DocumentId
-    trust_tier:                 TrustTier
+    dimensions:                 TrustDimensions  // незалежні нелінійні виміри довіри
     trust_state:                PaymentTrustState
-    last_network_check_ms:      u64              // актуальність останньої перевірки мережевих даних
+    last_network_check_ms:      Optional<u64>    // null, якщо мережева перевірка ще не виконувалась
     unfinalized_graph_depth:    u32              // максимальна глибина кроків від емісії / контрольної точки
     missing_proofs_count:       u32              // кількість відсутніх попередніх документів
     issuer_status_summaries:    List<{
@@ -261,30 +293,31 @@ PaymentTrustAssessment {
                                     known_operational: bool
                                     reserve_audit_ref: Optional<DocumentId>
                                 }>
-    independent_audits_clean:   u32              // кількість унікальних ключів валідаторів із вердиктом CLEAN
-    audits_with_warnings:       u32              // звіти з INCOMPLETE_HISTORY або розбіжностями
-    guaranteed_ratio_bps:       u16              // частка суми пакета (0..10000), покрита повними гарантіями
+    audit_summary:              AuditAggregation
+    guaranteed_ratio_bps:       u16              // фактична неперетинна частка покритих виходів (0..10000)
     finalized_ratio_bps:        u16              // частка суми пакета (0..10000), остаточно підтверджена шлюзами
-    explicit_risk_factors:      List<RiskReason> // конкретні встановлені факти (без синтетичних % на кшталт 97.8%)
-    recommended_next_action:    Optional<ActionType>
+    explicit_risk_factors:      List<RiskReason> // конкретні встановлені факти (без синтетичних %)
+    recommended_next_action:    ActionType       // може бути NONE для повсякденних платежів
+    derived_ui_summary:         DerivedTrustSummary // лише підказка інтерфейсу, не джерело рішень
 }
 ```
 
-#### Багаторівнева прогресивна оцінка довіри (`Progressive Trust Disclosure`)
-Довіра до платежу розглядається як **багатовимірна характеристика, що змінюється з часом при незмінному підписаному документі** (охоплює криптографічну справжність, право розпорядження, походження до емісії, фінансову коректність, конфлікти, повноту й актуальність інформації, надійність емітента, незалежний аудит, фінансове забезпечення та остаточність):
-1. **Автоматична безкоштовна перевірка передусім:** гаманець автоматично дозавантажує доступні публічні докази витрат і конфліктів у P2P-мережі (`0` протокольних комісій), не змушуючи користувача платити за те, що система може перевірити самостійно.
-2. **Тільки встановлені факти без вигаданої імовірності:** клієнт детерміновано формує `PaymentTrustAssessment`, окремо враховуючи частки кожного `issuer_gateway_id` у `PaymentBundle`, і **не показує штучних відсоткових балів на кшталт `97,8%`** без статистично обґрунтованої методики.
-3. **Колективний аудит і чесне Sybil-обмеження:** для важливих угод клієнт може опитати $k$ валідаторів різних операторів (зі зняттям звітів про повноту та докази), але протокол чесно попереджає, що **навіть $k$ позитивних аудитів не гарантують відсутності прихованої подвійної витрати, а $k$ вузлів не обов’язково належать $k$ незалежним організаціям**.
+#### Багаторівнева нелінійна оцінка довіри (`Progressive Trust Disclosure`)
+Довіра не зводиться до єдиної лінійної шкали, оскільки аудит, фінансова гарантія та остаточність не замінюють одне одного автоматично:
+1. **Самостійний статус безкоштовної мережевої перевірки (`network_observability`):** гаманець автоматично дозавантажує доступні публічні докази витрат і конфліктів у P2P-мережі (`0` комісій) та чітко розрізняє `NOT_CHECKED` (лише локально), `CHECKED` (актуальні P2P-дані) і `STALE`, не підміняючи безкоштовну перевірку платним аудитом.
+2. **Незалежність і якість аудиторів важливіші за кількість:** `AuditAggregation` розрізняє кількість звітів, кількість криптографічних ключів і кількість підтверджено незалежних операторів, а також окремо відсіює застарілі чи поверхневі звіти (`10` застарілих звітів не дорівнюють `1` актуальному повному).
+3. **Неперетинне покриття гарантій:** `guaranteed_ratio_bps` обчислюється на рівні конкретних виходів (`UTXO`) пакета з перевіркою бенефіціара, строку дії, умов покриття та доступності застави; дві гарантії по `500 USDT` на один і той самий вихід дають `500 USDT` (`50%`) покриття, а не `1000 USDT`.
+4. **Залишкові ризики навіть при `FINALIZED` і розрізнення конфлікту:** остаточно підтверджені кошти все одно несуть ризики контрагента-емітента (неплатоспроможність, резерви, компрометація ключів шлюзу), а затвердження однієї гілки шлюзом переводить конфлікт на ній у `RESOLVED_FINAL`, не анулюючи її через існування програшного дубліката.
+5. **Контекстна рекомендація без нав’язування платних послуг:** `recommended_next_action` враховує суму платежу, політику користувача, характер ризику й наявні докази; для більшості повсякденних платежів рекомендованою дією є `ActionType.NONE`.
 
 ```mermaid
 flowchart TD
-    A["Локальне отримання чека / PaymentBundle"] --> B["Автономна перевірка підписів, сум і відомих конфліктів"]
-    B --> C{"Звичайний платіж чи підвищений ризик?"}
-    C -- "Звичайний" --> D["Локальне зарахування без зовнішніх запитів"]
-    C -- "Підвищений ризик" --> E["Безкоштовна P2P-звірка + PaymentTrustAssessment"]
-    E --> F["Крок 1: Платний аудит (1 або k незалежних валідаторів)"]
-    F --> G["Крок 2: Опціональна гарантія покриття незатвердженого графа"]
-    G --> H["Крок 3: Остаточне погашення / контрольна точка у шлюзі-емітенті"]
+    A["Отримання платежу"] --> B["Автоматична безкоштовна локальна перевірка"]
+    B --> C["Автоматичне використання доступних даних P2P"]
+    C --> D["Формування багатовимірного PaymentTrustAssessment"]
+    D --> E{"Користувача влаштовує рівень довіри?"}
+    E -- "Так (ActionType.NONE)" --> F["Вільне використання коштів без жодних платних сервісів"]
+    E -- "Бажає додаткової перевірки" --> G["Незалежний аудит / Мульти-аудит / Гарантія / Остаточність емітента"]
 ```
 
 ### 8.3. Універсальний механізм платних послуг
@@ -622,116 +655,126 @@ function finalize_audit_order(wallet, order, report):
     return report
 
 
-function evaluate_payment_trust(wallet, payment_bundle, min_independent_auditors, freshness_ttl_ms):
-    // Гаманець спочатку безкоштовно використовує локальні та доступні P2P-дані
-    if now_ms() - wallet.last_network_check_ms(payment_bundle.id) > freshness_ttl_ms and wallet.p2p_online():
-        refresh_free_p2p_proofs_and_conflicts(wallet, payment_bundle)
+function compute_non_overlapping_guarantee_coverage(payment_bundle, guarantees, now_ms):
+    covered_total = 0
+    for out in payment_bundle.recipient_outputs():
+        // Перетинні гарантії на один і той самий вихід НЕ підсумовуються вище номіналу цього виходу
+        valid_for_out = filter(guarantees, g ->
+            g.valid_from_ms <= now_ms and now_ms <= g.valid_until_ms
+            and g.beneficiary == out.recipient_address
+            and g.covers_full_unfinalized_branch(out.utxo_ref)
+            and g.has_verified_issuer_collateral_headroom()
+        )
+        best_coverage_on_out = max_single_or_disjoint_coverage(out.amount, valid_for_out)
+        covered_total = checked_add_u256(covered_total, min(out.amount, best_coverage_on_out))
+    return checked_ratio_bps(covered_total, payment_bundle.total_amount)
+
+
+function evaluate_payment_trust(wallet, payment_bundle, trust_policy, freshness_ttl_ms):
+    now = now_ms()
+    // 1. Автоматичне безкоштовне використання доступних даних P2P без заміни платним аудитом
+    if wallet.p2p_online():
+        last_check = wallet.last_network_check_ms(payment_bundle.id)
+        if last_check == null or now - last_check > freshness_ttl_ms:
+            refresh_free_p2p_proofs_and_conflicts(wallet, payment_bundle)
 
     state = wallet.compute_payment_trust_state(payment_bundle)
     checked_at = wallet.last_network_check_ms(payment_bundle.id)
+    net_status = (checked_at == null) ? NOT_CHECKED : ((now - checked_at <= freshness_ttl_ms) ? CHECKED : STALE)
+
     issuer_summaries = wallet.inspect_issuer_statuses(payment_bundle)
-    risks = []
-
-    conflict_reports = filter(state.audit_reports, r -> r.verdict == CONFLICT_DETECTED or length(r.conflicts_found) > 0)
-    if state.local_validation == INVALID or state.conflict_status == CONFLICT_DETECTED or state.finality_status == REJECTED_BY_ISSUER or length(conflict_reports) > 0:
-        return PaymentTrustAssessment(
-            payment_id = payment_bundle.id,
-            trust_tier = LOCAL_INVALID_OR_CONFLICTED,
-            trust_state = state,
-            last_network_check_ms = checked_at,
-            issuer_status_summaries = issuer_summaries,
-            explicit_risk_factors = derive_conflict_or_invalidity_reasons(state, conflict_reports),
-            recommended_next_action = REJECT_OR_DISPUTE
-        )
-
+    issuer_rel = derive_issuer_reliability(issuer_summaries)
     missing_count = count_missing_ancestors(wallet.local_db, payment_bundle)
     depth = max_unfinalized_depth(wallet.local_db, payment_bundle)
-    if depth > wallet.policy.recommended_checkpoint_depth:
-        risks.append(DEEP_UNFINALIZED_GRAPH(depth))
-    if now_ms() - checked_at > freshness_ttl_ms:
-        risks.append(STALE_NETWORK_VIEW(checked_at))
 
-    if state.local_validation == INCOMPLETE or missing_count > 0:
-        risks.append(MISSING_PROVENANCE_LINKS(missing_count))
-        return PaymentTrustAssessment(
-            payment_id = payment_bundle.id,
-            trust_tier = LOCAL_INCOMPLETE_HISTORY,
-            trust_state = state,
-            last_network_check_ms = checked_at,
-            unfinalized_graph_depth = depth,
-            missing_proofs_count = missing_count,
-            issuer_status_summaries = issuer_summaries,
-            explicit_risk_factors = risks,
-            recommended_next_action = FETCH_P2P_PROOFS
-        )
-
-    // Точний розрахунок часток у базисних пунктах (0..10000) з урахуванням неатомарності шлюзів
     finalized_bps = checked_ratio_bps(compute_finalized_amount(payment_bundle, state), payment_bundle.total_amount)
-    if finalized_bps == 10000:
-        return PaymentTrustAssessment(
-            payment_id = payment_bundle.id,
-            trust_tier = ISSUER_FINALIZED,
-            trust_state = state,
-            last_network_check_ms = checked_at,
-            unfinalized_graph_depth = 0,
-            missing_proofs_count = 0,
-            issuer_status_summaries = issuer_summaries,
-            finalized_ratio_bps = 10000,
-            explicit_risk_factors = [],
-            recommended_next_action = null
-        )
+    finality_dim = (finalized_bps == 10000) ? FULL : ((finalized_bps > 0) ? PARTIAL : NONE)
 
-    guaranteed_bps = checked_ratio_bps(compute_full_graph_guaranteed_amount(payment_bundle, state.guarantees), payment_bundle.total_amount)
-    protocol_err_audits = filter(state.audit_reports, r -> r.verdict == PROTOCOL_ERROR)
-    incomplete_audits = filter(state.audit_reports, r -> r.verdict == INCOMPLETE_HISTORY)
-    clean_validators = distinct_validators_with_verdict(state.audit_reports, CLEAN_IN_OBSERVED_GRAPH)
-    warning_count = length(protocol_err_audits) + length(incomplete_audits)
+    // Розрізнення активного конфлікту та конфлікту, остаточно розв'язаного затвердженням саме цієї гілки
+    conflict_reports = filter(state.audit_reports, r -> r.verdict == CONFLICT_DETECTED or length(r.conflicts_found) > 0)
+    has_unresolved_conflict = (state.conflict_status == CONFLICT_DETECTED or length(conflict_reports) > 0) and finality_dim != FULL
+    conflict_dim = (state.finality_status == REJECTED_BY_ISSUER or has_unresolved_conflict)
+        ? DETECTED
+        : ((state.conflict_status == CONFLICT_DETECTED and finality_dim == FULL) ? RESOLVED_FINAL : NONE_DETECTED)
 
-    if finalized_bps < 10000:
+    audit_agg = aggregate_audits(state.audit_reports, now, freshness_ttl_ms, wallet.operator_registry)
+    audit_dim = (audit_agg.distinct_crypto_identities == 0) ? NONE : ((audit_agg.distinct_crypto_identities == 1) ? SINGLE : MULTIPLE)
+
+    guaranteed_bps = compute_non_overlapping_guarantee_coverage(payment_bundle, state.guarantees, now)
+    guarantee_dim = (guaranteed_bps == 10000) ? FULL : ((guaranteed_bps > 0) ? PARTIAL : NONE)
+
+    crypto_dim = (state.local_validation == VALID) ? VALID : ((state.local_validation == INCOMPLETE) ? PARTIALLY_VERIFIED : INVALID)
+    prov_dim = (missing_count == 0) ? COMPLETE : INCOMPLETE
+
+    risks = []
+    if crypto_dim == INVALID or state.finality_status == REJECTED_BY_ISSUER or conflict_dim == DETECTED:
+        risks.extend(derive_conflict_or_invalidity_reasons(state, conflict_reports))
+    if conflict_dim == RESOLVED_FINAL:
+        risks.append(LOSING_CONFLICT_BRANCH_RESOLVED_BY_ISSUER)
+    if prov_dim == INCOMPLETE:
+        risks.append(MISSING_PROVENANCE_LINKS(missing_count))
+    if net_status == NOT_CHECKED:
+        risks.append(NETWORK_NOT_SYNCED_LOCAL_ONLY)
+    elif net_status == STALE:
+        risks.append(STALE_NETWORK_VIEW(checked_at))
+    if depth > trust_policy.recommended_checkpoint_depth and finality_dim != FULL:
+        risks.append(DEEP_UNFINALIZED_GRAPH(depth))
+    if finality_dim != FULL:
         risks.append(NOT_FINALIZED_BY_ISSUER(finalized_bps))
-    if length(protocol_err_audits) > 0:
-        risks.append(VALIDATOR_REPORTED_PROTOCOL_ERROR(length(protocol_err_audits)))
-    if length(incomplete_audits) > 0:
-        risks.append(VALIDATOR_OBSERVED_INCOMPLETE_HISTORY(length(incomplete_audits)))
+    // Навіть за FINALIZED зберігаються ризики фінансового контрагента-емітента
+    risks.append(ISSUER_COUNTERPARTY_RISK(issuer_summaries))
+    if issuer_rel != OPERATIONAL:
+        risks.append(ISSUER_SOLVENCY_OR_OPERATIONAL_CONCERN)
+    if audit_agg.divergent_or_error_reports > 0:
+        risks.append(AUDIT_DIVERGENCE_OR_PROTOCOL_ERROR(audit_agg.divergent_or_error_reports))
+    if audit_agg.outdated_or_shallow_reports > 0 and audit_agg.fresh_full_clean_reports == 0:
+        risks.append(ONLY_OUTDATED_OR_SHALLOW_AUDITS)
+    if audit_agg.distinct_crypto_identities > 1 and audit_agg.verified_independent_operators < audit_agg.distinct_crypto_identities:
+        risks.append(UNVERIFIED_OPERATOR_INDEPENDENCE)
 
-    if guaranteed_bps == 10000 and length(protocol_err_audits) == 0:
-        tier = ECONOMICALLY_GUARANTEED
-        next_action = FINALIZE_AT_GATEWAY
-    elif length(clean_validators) >= min_independent_auditors and warning_count == 0:
-        tier = AUDITED_MULTI_INDEPENDENT
-        risks.append(RESIDUAL_UNPUBLISHED_OR_CORRELATED_OPERATOR_RISK)
-        next_action = BUY_GUARANTEE
-    elif length(clean_validators) >= 1 and length(protocol_err_audits) == 0:
-        tier = AUDITED_SINGLE
-        risks.append(SINGLE_VALIDATOR_BLIND_SPOT)
-        next_action = ORDER_MULTI_AUDIT
-    else:
-        tier = LOCAL_VALID_UNOBSERVED
-        risks.append(UNAUDITED_DOUBLE_SPEND_RISK)
-        next_action = ORDER_MULTI_AUDIT
+    dims = TrustDimensions(
+        crypto_validity = crypto_dim,
+        provenance_completeness = prov_dim,
+        network_observability = net_status,
+        conflict_state = conflict_dim,
+        audit_status = audit_dim,
+        guarantee_coverage = guarantee_dim,
+        finality_status = finality_dim,
+        issuer_reliability = issuer_rel
+    )
+
+    // Контекстна рекомендація: NONE є нормою для повсякденних платежів; платні сервіси не нав'язуються
+    next_action = choose_contextual_action(
+        amount = payment_bundle.total_amount,
+        dimensions = dims,
+        audit_agg = audit_agg,
+        guaranteed_bps = guaranteed_bps,
+        finalized_bps = finalized_bps,
+        policy = trust_policy
+    )
 
     return PaymentTrustAssessment(
         payment_id = payment_bundle.id,
-        trust_tier = tier,
+        dimensions = dims,
         trust_state = state,
         last_network_check_ms = checked_at,
         unfinalized_graph_depth = depth,
-        missing_proofs_count = 0,
+        missing_proofs_count = missing_count,
         issuer_status_summaries = issuer_summaries,
-        independent_audits_clean = length(clean_validators),
-        audits_with_warnings = warning_count,
+        audit_summary = audit_agg,
         guaranteed_ratio_bps = guaranteed_bps,
         finalized_ratio_bps = finalized_bps,
         explicit_risk_factors = risks,
-        recommended_next_action = next_action
+        recommended_next_action = next_action,
+        derived_ui_summary = derive_ui_summary_only(dims)
     )
 
 
-function request_multi_validator_audit(wallet, payment_bundle, validator_peers, audit_scope, min_independent_auditors):
+function request_multi_validator_audit(wallet, payment_bundle, validator_peers, audit_scope, trust_policy, freshness_ttl_ms):
     distinct_peers = unique_by_validator_address(validator_peers)
     for peer in distinct_peers:
         request_paid_audit(wallet, payment_bundle.id, peer, audit_scope, allow_new_audit_opt = false)
-    return evaluate_payment_trust(wallet, payment_bundle, min_independent_auditors)
+    return evaluate_payment_trust(wallet, payment_bundle, trust_policy, freshness_ttl_ms)
 ```
 
 #### Багатопристроєве використання гаманця та межі синхронізації стану
