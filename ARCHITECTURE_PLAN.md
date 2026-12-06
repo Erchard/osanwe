@@ -113,6 +113,8 @@
 - **Реплікація зацікавленими вузлами:** архівні вузли, валідатори та шлюзи підтримують взаємну реплікацію публічних доказів витрат і зашифрованих документів для обраних валют/емітентів.
 - **Протокол синхронізації пропущених подій:** вузли звіряють пропущені інтервали й відсутні вузли графа по `Request/Response` після тимчасового відключення.
 - **Резервне копіювання разом із документами:** резервна копія гаманця користувача **обов’язково містить як секретні ключі, так і локально збережені фінансові документи та докази походження UTXO**. Відновлення лише секретних ключів без документів недостатнє для доступу до локально отриманих, але не опублікованих коштів.
+- **Повний локальний архів користувача з DAG-дедуплікацією:** кожен гаманець зберігає **всю власну історію вхідних та вихідних платежів** (`Transactions`, `FinancialProofs`, `PersonalDetails`, `AuditReport`, `GuaranteeCertificate`, квитанції шлюзів) і дедуплікує спільні вузли графа походження за `tx_id` (Content-Addressed DAG). Навіть для тисяч власних платежів такий архів займає десятки мегабайтів, а активний пакет для партнерів після контрольної точки починається вже від `CheckpointDocument` без втрати власного архіву.
+- **Авторизована видача історії серверам аудиту та партнерам на запит:** за наявності з’єднання (через `Request/Response`) або експорту файлом гаманець може будь-коли надати запитувані `FinancialProofs` конкретної гілки платежу чи узгоджений звіт із власної історії виключно в межах явно підтвердженого власником дозволу (`DisclosureGrant`); несанкціоноване витягування приватної історії зовнішніми сервісами заборонено.
 - **Перевірка доступності перед прийняттям платежу:** приймаючи чек, гаманець отримувача перевіряє локальну наявність або мережеву досяжність усього незатвердженого ланцюга доказів (або вимагає від відправника **самодостатній пакет**).
 - **Повне відновлення гаманця:** процедура відновлення поєднує імпорт ключів, відновлення локального архіву документів із резервної копії та дозавантаження відомих мережі/шлюзу станів.
 
@@ -446,6 +448,38 @@ AuditReport {
     verdict:              enum { CLEAN_IN_OBSERVED_GRAPH, INCOMPLETE_HISTORY, CONFLICT_DETECTED, PROTOCOL_ERROR }
     validator_signature:  Signature
 }
+
+ProvenanceRequest {
+    request_id:           DocumentId
+    requester_address:    WalletAddress     // партнер, який отримав платіж, або аудитор
+    target_tx_ids:        List<DocumentId>  // конкретні tx_id, походження яких запитується
+    include_up_to_anchor: bool              // включити DAG-дедупліковані FinancialProofs до емісії/чекпойнта
+    disclosure_grant:     Optional<DisclosureGrant> // обов'язково для сторонніх запитів або ширшої звірки
+}
+
+DisclosureGrant {
+    grant_id:             DocumentId
+    owner_address:        WalletAddress
+    grantee_address:      WalletAddress     // адреса конкретного партнера або сервера аудиту
+    scope:                enum { SINGLE_PAYMENT_PROVENANCE, DATE_RANGE_STATEMENT, CURRENCY_HISTORY, FULL_OWN_HISTORY }
+    target_payment_ids:   List<DocumentId>
+    currency_filter:      Optional<CurrencyId>
+    from_ms:              Optional<u64>
+    to_ms:                Optional<u64>
+    include_personal_details: bool          // false за замовчуванням: розкривати лише FinancialProofs
+    include_audits_and_guarantees: bool
+    expires_at_ms:        u64
+    owner_signature:      Signature         // без дійсного підпису власника гаманець НЕ видає історію
+}
+
+DisclosureExport {
+    export_id:            DocumentId
+    grant_id:             Optional<DocumentId>
+    encrypted_payload:    EncryptedContainer // зашифровано для grantee_address / requester_address
+    disclosure_commitment:Digest             // прив'язка до канонічного набору експортованих документів
+    exported_tx_count:    u32
+    owner_signature:      Signature
+}
 ```
 
 #### Механіка та комерційні ризики аудиту
@@ -775,6 +809,42 @@ function request_multi_validator_audit(wallet, payment_bundle, validator_peers, 
     for peer in distinct_peers:
         request_paid_audit(wallet, payment_bundle.id, peer, audit_scope, allow_new_audit_opt = false)
     return evaluate_payment_trust(wallet, payment_bundle, trust_policy, freshness_ttl_ms)
+
+
+function handle_authorized_disclosure_request(wallet, request, owner_grant):
+    // Без явної згоди власника або підтвердженого права партнера на конкретну транзакцію видача заборонена
+    assert verify_signature(owner_grant, expected_signer = wallet.root_address) == true
+    assert now_ms() <= owner_grant.expires_at_ms
+    assert owner_grant.grantee_address == request.requester_address
+    assert request_within_grant_bounds(request, owner_grant) == true
+
+    matched_records = wallet.local_archive.query_authorized_history(
+        scope = owner_grant.scope,
+        target_payment_ids = (length(request.target_tx_ids) > 0) ? request.target_tx_ids : owner_grant.target_payment_ids,
+        currency_filter = owner_grant.currency_filter,
+        from_ms = owner_grant.from_ms,
+        to_ms = owner_grant.to_ms
+    )
+
+    // DAG-дедуплікований набір попередніх FinancialProofs (ніколи не включає чужі PersonalDetails)
+    provenance_proofs = wallet.local_archive.collect_deduplicated_ancestors(matched_records)
+    personal_section = owner_grant.include_personal_details ? extract_own_personal_details(matched_records) : []
+    trust_artifacts = owner_grant.include_audits_and_guarantees ? collect_audits_and_guarantees(matched_records) : []
+
+    (encrypted, commitment) = encrypt_disclosure_for_recipient(
+        recipient = owner_grant.grantee_address,
+        provenance_proofs = provenance_proofs,
+        personal_details = personal_section,
+        trust_artifacts = trust_artifacts
+    )
+
+    return sign_disclosure_export(
+        wallet = wallet,
+        grant_id = owner_grant.grant_id,
+        encrypted_payload = encrypted,
+        disclosure_commitment = commitment,
+        exported_tx_count = length(matched_records)
+    )
 ```
 
 #### Багатопристроєве використання гаманця та межі синхронізації стану
