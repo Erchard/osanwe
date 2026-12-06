@@ -183,32 +183,44 @@ sequenceDiagram
 
 ---
 
-## 8. Клієнтський інтерфейс дій та протокол платного аудиту
+## 8. Клієнтський інтерфейс дій, стани довіри та універсальний протокол платних послуг
 
-Архітектура націлена на максимально простий інтерфейс користувача, у якому всі базові платіжні дії виконуються **автономно, без обов’язкових посередників і з нульовою комісією (`0`)**, а платна довіра підключається за запитом до будь-якої операції.
+Архітектура націлена на максимально простий інтерфейс користувача, у якому всі базові платіжні дії виконуються **автономно, без обов’язкових посередників і з нульовою комісією (`0`)**, а будь-яка платна послуга (аудит, гарантія, випуск чи погашення, архівування) працює через єдиний платіжний механізм протоколу.
 
 ### 8.1. Базові дії користувача (повний продукт без скорочень)
 
 | Дія користувача | Поведінка системи | Залежність від посередників | Комісія протоколу |
 | :--- | :--- | :--- | :--- |
-| **Перегляд балансу всіх валют** | Показує зведений баланс за кожним `currency_id` (57+ активів) шляхом агрегації локальних UTXO з опційною деталізацією за `issuer_gateway_id` та статусом історії | **Немає** (локальний стан + опційна синхронізація P2P) | `0` |
-| **Відправлення на будь-яку адресу** | Автоматично підбирає UTXO, формує одиночний чек або `PaymentBundle`, підписує локально й передає отримувачу напряму чи через P2P/чергу | **Немає** (можливе навіть офлайн) | `0` |
+| **Перегляд балансу всіх валют** | Показує зведений баланс за кожним `currency_id` (57+ активів) шляхом агрегації незалежних `PaymentTrustState` локальних UTXO з опційною деталізацією за `issuer_gateway_id` | **Немає** (локальний стан + опційна синхронізація P2P) | `0` |
+| **Відправлення на будь-яку адресу** | Атомарно в локальній БД резервує UTXO, формує чек або `PaymentBundle`, підписує та ставить у чергу відправлення ДО самої передачі | **Немає** (можливе навіть офлайн) | `0` |
 | **Створення рахунку на оплату** | Локально формує та підписує структурований `Invoice` із потрібною сумою, валютою та переліком прийнятних емітентів | **Немає** | `0` |
 | **Оплата рахунку** | Перевіряє підпис `Invoice`, формує чек або `PaymentBundle` із прив’язкою `invoice_id` і передає отримувачу | **Немає** | `0` |
-| **Запит аудиту по будь-якому платежу** | Формує `AuditRequest` для обраної вхідної чи вихідної операції, оплачує виставлений валідатором рахунок безкомісійним платежем, розкриває потрібний граф і отримує підписаний `AuditReport` | **Опціональна ринкова послуга** (вибір будь-якого незалежного валідатора) | **Платна послуга валідатора** (оплачується звичайним безкомісійним переказом) |
+| **Запит платної послуги (аудиту/гарантії)** | Гаманець автоматично знаходить провайдерів, показує прості пропозиції, оплачує `ServiceQuote` безкомісійним платежем, виконує ідемпотентний запит і перевіряє підписаний результат | **Опціональна ринкова послуга** (вибір пропозиції одним підтвердженням) | **Платна послуга** (оплачується звичайним безкомісійним `PaymentBundle`) |
 
-### 8.2. Формальна специфікація клієнтських структур (рівень протоколу)
+Користувач не повинен вручну шукати валідаторів у DHT, розбиратися в їхніх мережевих адресах чи вибирати глибину графа UTXO — це автоматично виконує гаманець.
+
+### 8.2. Ортогональні стани довіри (`PaymentTrustState`) та клієнтські структури
+
+Статуси коштів реалізуються не одним взаємовиключним переліком `enum`, а **незалежними ортогональними характеристиками** (`PaymentTrustState`), оскільки платіж може бути одночасно локально перевіреним, аудованим і гарантованим, а згодом отримати конфлікт:
 
 ```text
+PaymentTrustState {
+    local_validation:     enum { VALID, INCOMPLETE, INVALID }
+    conflict_status:      enum { NO_KNOWN_CONFLICT, CONFLICT_DETECTED }
+    finality_status:      enum { UNFINALIZED, FINALIZED, REJECTED_BY_ISSUER }
+    audit_reports:        List<AuditReport>
+    guarantees:           List<GuaranteeCertificate>
+}
+
 WalletCurrencySummary {
     currency_id:          CurrencyId
     total_local_amount:   U256
-    locally_available:    U256
-    needs_verification:   U256              // неповна історія походження
-    conflicted_amount:    U256              // виключається зі звичайного витрачання
-    audited_amount:       U256              // статуси можуть поєднуватися
-    guaranteed_amount:    U256
-    finalized_amount:     U256
+    locally_available:    U256              // local_validation == VALID && conflict_status == NO_KNOWN_CONFLICT
+    needs_verification:   U256              // local_validation == INCOMPLETE && conflict_status == NO_KNOWN_CONFLICT
+    conflicted_amount:    U256              // conflict_status == CONFLICT_DETECTED || finality_status == REJECTED_BY_ISSUER
+    audited_amount:       U256              // count(audit_reports) > 0 (ортогонально до інших станів)
+    guaranteed_amount:    U256              // є чинні guarantees (не скасовує finality_status)
+    finalized_amount:     U256              // finality_status == FINALIZED
     by_gateway:           List<{
                               issuer_gateway_id:  GatewayId
                               amount:             U256
@@ -217,7 +229,30 @@ WalletCurrencySummary {
                               unfinalized_amount: U256
                           }>
 }
+```
 
+### 8.3. Універсальний механізм платних послуг
+
+Замість створення окремої платіжної інфраструктури під кожен сервіс усі платні операції використовують **єдиний універсальний цикл**, побудований поверх стандартних `Invoice` та `PaymentBundle`:
+
+| Послуга | Формальний результат (`SignedServiceResult`) |
+| :--- | :--- |
+| Аудит платежу | `AuditReport` |
+| Фінансова гарантія | `GuaranteeCertificate` |
+| Емісія активу | `IssuanceDocument` |
+| Погашення активу | `RedemptionReceipt` |
+| Перевипуск / контрольна точка | `CheckpointDocument` |
+| Архівне зберігання | `StorageReceipt` |
+
+```text
+ServiceDiscovery (DHT) -> ServiceRequest -> ServiceQuote + Invoice -> PaymentBundle -> Виконання послуги -> SignedServiceResult
+```
+
+Такий підхід дозволяє стороннім розробникам запускати нові види фінансових послуг без зміни базового платіжного протоколу Osanwe.
+
+### 8.4. Формальні структури рахунків та деталізованого аудиту
+
+```text
 Invoice {
     protocol_version:     u16
     invoice_id:           DocumentId        // унікальний хеш інвойсу
@@ -234,6 +269,7 @@ Invoice {
 
 AuditQuote {
     quote_id:             DocumentId
+    target_payment_id:    DocumentId        // обов'язкова прив'язка пропозиції до конкретного платежу
     validator_address:    WalletAddress
     target_scope:         enum { SINGLE_CHECK, FULL_UNFINALIZED_GRAPH }
     service_fee_invoice:  Invoice           // оплата послуги аудиту звичайним платежем
@@ -242,29 +278,38 @@ AuditQuote {
 }
 
 AuditRequest {
+    request_id:           DocumentId        // ключ ідемпотентності (повтор не вимагає повторної оплати)
     quote_id:             DocumentId
-    target_payment_id:    DocumentId        // ідентифікатор перевірюваного чека або PaymentBundle
+    target_payment_id:    DocumentId
     disclosure_package:   EncryptedContainer// вибіркове розкриття чека + графа походження для валідатора
+    disclosure_commitment:Digest            // криптографічна прив'язка до набору розкритих документів
     fee_payment:          PaymentBundle     // безкомісійна оплата за service_fee_invoice
 }
 
 AuditReport {
     report_id:            DocumentId
+    quote_id:             DocumentId        // прив'язка результату до погодженої комерційної пропозиції
     target_payment_id:    DocumentId
     validator_address:    WalletAddress
     observed_at_ms:       u64
-    checked_depth:        u32               // кількість перевірених кроків графа до емісії/чекпоінта
-    reached_checkpoint:   bool              // чи досягнуто кореневої емісії або контрольної точки шлюзу
-    sum_conservation_ok:  bool              // чи підтверджено збереження сум по всіх розкритих ланках
+    observation_cutoff_ms:u64               // момент часу, станом на який зафіксовано знання про конфлікти
+    checked_issuers:      List<GatewayId>
+    checked_documents:    List<DocumentId>
+    missing_documents:    List<DocumentId>
+    disclosure_commitment:Digest            // прив'язка до набору розкритих документів
+    checked_depth:        u32
+    reached_checkpoint:   bool
+    sum_conservation_ok:  bool
+    validation_errors:    List<String>      // виявлені порушення правил протоколу
     conflicts_found:      List<ConflictProof>
-    verdict:              enum { CLEAN_IN_OBSERVED_GRAPH, INCOMPLETE_HISTORY, CONFLICT_DETECTED }
+    verdict:              enum { CLEAN_IN_OBSERVED_GRAPH, INCOMPLETE_HISTORY, CONFLICT_DETECTED, PROTOCOL_ERROR }
     validator_signature:  Signature
 }
 ```
 
-### 8.3. Потік запиту платного аудиту по будь-якому платежу
-
-Оскільки послуга аудиту оплачується через стандартний механізм `Invoice -> PaymentBundle`, сам ринок аудиту не потребує окремої платіжної інфраструктури чи посередника:
+#### Механіка та комерційні ризики аудиту
+- **Ідемпотентність запиту:** повторна відправка того самого `AuditRequest` (через втрату зв’язку або таймаут) повинна повертати вже сформований `AuditReport` або статус очікування без вимоги повторної оплати.
+- **Комерційний ризик невиконання:** зберігається ризик, що користувач оплатить `service_fee_invoice`, а аудитор не надасть результат. Цей ризик знижується репутацією провайдерів у мережі, підписаним `AuditQuote` як доказом умов та добровільними гарантійними/ескроу-механізмами без запровадження обов’язкового посередника.
 
 ```mermaid
 sequenceDiagram
@@ -272,16 +317,18 @@ sequenceDiagram
     participant DHT as "libp2p Kademlia DHT"
     participant Val as "Обраний валідатор"
 
-    User->>DHT: 1. Пошук валідаторів для currency_id / issuer_gateway_id
-    User->>Val: 2. Запит умов перевірки для target_payment_id (Request/Response)
-    Val-->>User: 3. AuditQuote (ціна аудиту у формі підписаного Invoice)
-    User->>User: 4. Локальна підготовка fee_payment (комісія мережі = 0) + вибіркове розкриття графа
-    User->>Val: 5. AuditRequest (fee_payment + зашифрований для валідатора disclosure_package)
-    Val->>Val: 6. Перевірка оплати, сумового балансу графа та індексу конфліктів
-    Val-->>User: 7. Підписаний AuditReport (і опційна пропозиція GuaranteeCertificate)
+    User->>DHT: 1. Автоматичний ServiceDiscovery для валюти/емітента платежу
+    User->>Val: 2. Запит ServiceQuote для target_payment_id (Request/Response)
+    Val-->>User: 3. Підписаний AuditQuote (із target_payment_id + service_fee_invoice)
+    User->>User: 4. Атомарний локальний запис fee_payment (комісія = 0) + формування disclosure_package
+    User->>Val: 5. Ідемпотентний AuditRequest (повтор при збої без повторної оплати)
+    Val->>Val: 6. Перевірка оплати, сумового балансу графа та бази конфліктів до observation_cutoff_ms
+    Val-->>User: 7. Підписаний AuditReport (перевірка підпису, quote_id, платежу та disclosure_commitment)
 ```
 
-### 8.4. Псевдокод автономного платежу та платного аудиту
+### 8.5. Атомарність локального гаманця та псевдокод
+
+Критичною умовою запобігання випадковим подвійним витратам при збоях є **атомарна фіксація витрати UTXO та нових документів у локальній БД ДО будь-якої передачі чека отримувачу або в P2P-мережу**:
 
 ```text
 function create_autonomous_payment(wallet, recipient_address, currency_id, target_amount, invoice_opt):
@@ -292,59 +339,74 @@ function create_autonomous_payment(wallet, recipient_address, currency_id, targe
     else:
         allowed_gateways = wallet.default_accepted_gateways(currency_id)
 
-    selected_utxos = select_utxos_by_currency(wallet.utxos, currency_id, allowed_gateways, target_amount)
-    assert sum(selected_utxos) >= target_amount
+    db_tx = wallet.local_db.begin_serializable_tx()
+    try:
+        selected_utxos = db_tx.select_spendable_utxos(currency_id, allowed_gateways, target_amount)
+        assert sum(selected_utxos) >= target_amount
 
-    // Групування строго за issuer_gateway_id, щоб не змішувати зобов'язання різних шлюзів
-    grouped_inputs = group_by(selected_utxos, u -> u.issuer_gateway_id)
-    documents = []
-    public_spend_proofs = []
-    remaining_needed = target_amount
+        // Групування строго за issuer_gateway_id, щоб не змішувати зобов'язання різних шлюзів
+        grouped_inputs = group_by(selected_utxos, u -> u.issuer_gateway_id)
+        documents = []
+        change_utxos = []
+        public_spend_proofs = []
+        remaining_needed = target_amount
 
-    for (gateway_id, inputs) in grouped_inputs:
-        allocated = min(sum(inputs), remaining_needed)
-        if allocated == 0:
-            continue
-        remaining_needed -= allocated
-        change = sum(inputs) - allocated
+        for (gateway_id, inputs) in grouped_inputs:
+            allocated = min(sum(inputs), remaining_needed)
+            if allocated == 0:
+                continue
+            remaining_needed -= allocated
+            change = sum(inputs) - allocated
 
-        tx = build_transition(
-            currency_id = currency_id,
-            issuer_gateway_id = gateway_id,
-            inputs = inputs,
-            outputs = [
-                output(recipient_address, allocated, invoice_id = invoice_opt?.invoice_id),
-                if change > 0 then output(wallet.own_address, change)
-            ]
+            tx = build_transition(
+                currency_id = currency_id,
+                issuer_gateway_id = gateway_id,
+                inputs = inputs,
+                outputs = [
+                    output(recipient_address, allocated, invoice_id = invoice_opt?.invoice_id),
+                    if change > 0 then output(wallet.own_address, change)
+                ]
+            )
+            signed_doc = wallet.sign_document(tx)
+            spend_proof = wallet.sign_public_spend_proof(inputs, signed_doc.id)
+
+            documents.append(encrypt_for_recipient_and_archive(signed_doc, recipient_address))
+            if change > 0:
+                change_utxos.append(signed_doc.change_output())
+            public_spend_proofs.append(spend_proof)
+
+        bundle = PaymentBundle(
+            documents = documents,
+            provenance_graph = db_tx.collect_required_ancestors(selected_utxos),
+            network_fee = 0
         )
-        signed_doc = wallet.sign_document(tx)
-        spend_proof = wallet.sign_public_spend_proof(inputs, signed_doc.id)
 
-        documents.append(encrypt_for_recipient_and_archive(signed_doc, recipient_address))
-        public_spend_proofs.append(spend_proof)
+        // Атомарна фіксація стану ДО виходу даних за межі пристрою
+        db_tx.mark_utxos_spent(selected_utxos, by_bundle = bundle.id)
+        db_tx.insert_utxos(change_utxos)
+        db_tx.save_payment_bundle(bundle)
+        db_tx.cache_public_spend_proofs(public_spend_proofs)
+        db_tx.enqueue_delivery_task(recipient_address, bundle)
+        db_tx.enqueue_outbox_announcements(to_compact_announcements(public_spend_proofs))
+        db_tx.commit()
+    catch err:
+        db_tx.rollback()
+        throw err
 
-    bundle = PaymentBundle(
-        documents = documents,
-        provenance_graph = collect_required_ancestors(selected_utxos),
-        network_fee = 0
-    )
-
-    deliver_direct_or_queue(recipient_address, bundle)
-    cache_public_spend_proofs(public_spend_proofs)   // доступні за Request/Response
-    announcements = to_compact_announcements(public_spend_proofs)
-    if online():
-        publish_compact_announcements(announcements) // легкий анонс у GossipSub
-    else:
-        wallet.outbox_queue.push(announcements)
-
+    // При збої після COMMIT черга повторює доставку вже збереженого документа,
+    // а НЕ створює нову транзакцію на ті самі UTXO
+    dispatch_pending_deliveries_and_outbox(wallet)
     return bundle
 
 
 function request_paid_audit(wallet, target_payment_id, validator_peer, audit_scope):
     quote = p2p_request(validator_peer, GetAuditQuote(target_payment_id, audit_scope))
     assert verify_signature(quote) == true
+    assert quote.target_payment_id == target_payment_id
+    assert quote.target_scope == audit_scope
+    assert now_ms() <= quote.valid_until_ms
 
-    // Оплата аудиту виконується тим самим автономним безкомісійним механізмом
+    // Оплата аудиту виконується тим самим атомарним безкомісійним механізмом
     fee_payment = create_autonomous_payment(
         wallet = wallet,
         recipient_address = quote.service_fee_invoice.payee_address,
@@ -358,20 +420,84 @@ function request_paid_audit(wallet, target_payment_id, validator_peer, audit_sco
         include_ancestors = (audit_scope == FULL_UNFINALIZED_GRAPH),
         encrypt_for = quote.validator_address
     )
+    expected_commitment = compute_digest(disclosure)
 
-    report = p2p_request(validator_peer, AuditRequest(
+    req = AuditRequest(
+        request_id = deterministic_request_id(quote.quote_id, target_payment_id),
         quote_id = quote.quote_id,
         target_payment_id = target_payment_id,
         disclosure_package = disclosure,
+        disclosure_commitment = expected_commitment,
         fee_payment = fee_payment
-    ))
-    assert verify_signature(report) == true
+    )
+
+    // Ідемпотентні повтори того самого req при мережевих збоях
+    report = p2p_request_idempotent(validator_peer, req)
+    assert verify_signature(report, expected_signer = quote.validator_address) == true
+    assert report.quote_id == quote.quote_id
+    assert report.target_payment_id == target_payment_id
+    assert report.validator_address == quote.validator_address
+    assert report.disclosure_commitment == expected_commitment
     return report
 ```
 
+#### Залишкові ризики керування локальним станом
+Локальна ACID-транзакція БД виключає випадковий збій на одному пристрої, але сама собою не вирішує двох сценаріїв, які потребують додаткової синхронізації:
+1. **Відновлення застарілої резервної копії:** старий бекап містить уже витрачені пізніше UTXO; після відновлення гаманець зобов’язаний звірити свої UTXO з публічними доказами витрат у P2P-мережі, валідаторів і шлюзів перед новим витрачанням.
+2. **Одночасне використання одного гаманця на кількох пристроях:** без координації чи розділених робочих виходів (окремих UTXO/субрахунків на пристрій) два пристрої можуть незалежно вибрати один і той самий UTXO.
+
 ---
 
-## 9. Порівняння з типовим блокчейном
+## 9. Межі відповідальності архітектурних компонентів
+
+Жоден компонент не повинен перебирати на себе повноваження іншого рівня:
+
+| Компонент | Відповідальність |
+| :--- | :--- |
+| **Гаманець** | Автономний фінансовий облік, атомарне керування локальною БД UTXO, інтерфейс та операції користувача |
+| **Платіжний протокол** | Формальні правила формування, серіалізації та перевірки фінансових документів, інвойсів і пакетів |
+| **Криптографічне ядро** | Справжність підписів, цілісність ідентифікаторів та конфіденційність документів/ключів |
+| **P2P-мережа (`libp2p`)** | Пошук учасників/документів, доставка та асинхронне поширення інформації без права цензури |
+| **Валідатор** | Збір публічних фактів витрат, виявлення конфліктів у графі та надання платного аудиту |
+| **Фінансовий гарант** | Економічна компенсація визначених ризиків із зарезервованої застави |
+| **Фінансовий шлюз** | Емісія, облік резервів і лімітів застав, остаточність і погашення всього незатвердженого графа |
+| **Архівний вузол** | Довгострокова реплікація й доступність публічних доказів та зашифрованих документів |
+
+---
+
+## 10. Фундаментальний тест коректності та відкриті виклики
+
+### 10.1. Критерій автономності: «Що станеться, якщо всі зовнішні сервіси Osanwe одночасно стануть недоступними?»
+
+Будь-яке архітектурне рішення перевіряється цим тестом: якщо недоступність зовнішнього сервісу блокує базові платіжні операції, воно суперечить концепції Osanwe.
+
+| Функція | Поведінка при повній недоступності зовнішніх сервісів |
+| :--- | :--- |
+| Перегляд локальних балансів | **Працює** |
+| Створення гаманця | **Працює** |
+| Створення платежу | **Працює** |
+| Передача чека файлом / офлайн-каналом | **Працює** |
+| Імпорт отриманого чека / пакета | **Працює** |
+| Створення рахунку | **Працює** |
+| Оплата рахунку | **Працює** |
+| Локальна криптографічна перевірка | **Працює** |
+| Перевірка наявної локальної історії | **Працює** |
+| Подальше витрачання локально доступних коштів | **Працює** (із прийняттям відповідних ризиків при неповній історії) |
+| Мережева синхронізація та публікація анонсів | **Очікує відновлення зв’язку** (у локальній черзі) |
+| Зовнішній аудит | **Тимчасово недоступний** |
+| Фінансове гарантування | **Тимчасово недоступне** |
+| Емісія та погашення активів | **Тимчасово недоступні** |
+
+### 10.2. Подальші напрями формалізації (без скорочення продукту)
+Фундаментальна концепція сформована; подальша інженерна деталізація перед реалізацією зосереджується на чотирьох питаннях:
+1. Формальна коректність переходів фінансового протоколу та тест-вектори графа.
+2. Захист від випадкових подвійних витрат при відновленні застарілих бекапів і мультипристроєвому використанні.
+3. Надійність реплікації й доступності приватної історії походження коштів.
+4. Механіка економічної забезпеченості застав гарантів у конкурентному ринку шлюзів.
+
+---
+
+## 11. Порівняння з типовим блокчейном
 
 | Властивість | Типовий блокчейн | Osanwe |
 | :--- | :--- | :--- |
@@ -389,7 +515,7 @@ function request_paid_audit(wallet, target_payment_id, validator_peer, audit_sco
 
 ---
 
-## 10. Зв’язок з іншими документами проєкту
+## 12. Зв’язок з іншими документами проєкту
 
 - Повна продуктова концепція, сценарії інтерфейсу користувача та логічна структура автономного гаманця описані в **[APP_CONCEPT.md](APP_CONCEPT.md)**.
 - Конкретні криптографічні алгоритми, вимоги до квантової стійкості, керування ключами, серіалізація та формати зашифрованих контейнерів описано окремо в **[POST_QUANTUM_PLAN.md](POST_QUANTUM_PLAN.md)** (розділи `POST_QUANTUM_PLAN.md`, що торкаються застарілої серверної моделі, мають узгоджуватися з цією децентралізованою архітектурою без зміни самих криптографічних примітивів).
