@@ -128,10 +128,19 @@
 | **2. Зашифровані фінансові документи** | Контейнери, у яких сума, адреса отримувача, інвойс та ланцюг деталей закриті шифруванням | **Можуть зберігатися та реплікуватися мережею** (кешами, архівами, валідаторами) без розкриття відкритого змісту |
 | **3. Розшифрований зміст документів** | Точна сума, адреса отримувача, призначення платежу, деталі інвойсу та повні докази походження | **Лише законним власникам та авторизованим учасникам** (обраному аудитору на час перевірки, шлюзу-емітенту при погашенні) |
 
-### Властивості цієї моделі
-- **Доказ витрати без фейків і без витоку суми:** окремий публічний доказ витрати підписується власником відповідного UTXO і криптографічно прив’язаний до зашифрованого чека. Завдяки цьому валідатори накопичують достовірну інформацію про факти витрачання й конфлікти, не маючи доступу до приватного змісту платежів, і ніхто сторонній не може згенерувати фальшиве оголошення про витрачання чужого виходу.
-- **Аудит за вибірковим розкриттям:** щоб перевірити збереження сум уздовж графа походження, клієнт розкриває відповідні документи обраному валідатору (в межах платного аудиту) або шлюзу-емітенту (під час погашення чи випуску контрольної точки).
-- **Чесні межі конфіденційності:** публічні ідентифікатори витрат UTXO все одно відображають топологію переходів між ідентифікаторами виходів, тому протокол забезпечує захист сум і деталей сторін, а не абсолютну анонімність графа.
+### Доступність фінансової історії для наступних власників та межі приватності
+Якщо ланцюг переходів виглядає як `Шлюз -> Аліса -> Богдан -> Віктор -> Марія`, і кожен документ зашифровано лише для безпосереднього отримувача, `Марія` не зможе перевірити збереження сум у попередніх ланках. Щоб цього уникнути без втрати приватності персональних коментарів, приватний вміст документа поділяється на чотири категорії:
+
+| Категорія приватного змісту | Поведінка при подальшій передачі |
+| :--- | :--- |
+| **Фінансові докази (`FinancialProofs`)** | Автоматично передаються наступним власникам коштів у необхідному для перевірки походження обсязі (в межах `PaymentBundle`) |
+| **Персональні деталі платежу (`PersonalDetails`)** | Залишаються виключно між безпосереднім відправником і отримувачем; наступним власникам не передаються |
+| **Результати аудитів (`AuditReport`)** | Передаються далі лише за потреби |
+| **Фінансові гарантії (`GuaranteeCertificate`)** | Передаються лише відповідно до умов конкретної гарантії |
+
+- **Доказ витрати без дублювання підпису:** публічний доказ витрати UTXO (`PublicSpendProof`) перевикористовує вже наявний підпис авторизації відповідного входу (`InputAuthorization`) разом із публічним заголовком транзакції, не вимагаючи другого підпису.
+- **Аудит за вибірковим розкриттям:** для незалежної перевірки балансу сум уздовж графа клієнт передає аудитору чи шлюзу лише необхідний набір `FinancialProofs`.
+- **Чесні межі конфіденційності:** публічні ідентифікатори витрат відображають топологію переходів між виходами, а **повна приватність попередніх сум від наступних власників тих самих коштів (`Віктор -> Марія`) без додаткових криптографічних доказів не забезпечується** (водночас суми й персональні коментарі залишаються прихованими від сторонніх спостерігачів мережі та архівних вузлів).
 
 ---
 
@@ -250,14 +259,55 @@ ServiceDiscovery (DHT) -> ServiceRequest -> ServiceQuote + Invoice -> PaymentBun
 
 Такий підхід дозволяє стороннім розробникам запускати нові види фінансових послуг без зміни базового платіжного протоколу Osanwe.
 
-### 8.4. Формальні структури контактних даних, рахунків та деталізованого аудиту
+### 8.4. Єдина структура транзакції та формальні структури протоколу
+
+Щоб уникнути дублювання громіздких постквантових підписів, транзакція та `PublicSpendProof` спираються на **єдиний підпис авторизації входу** всередині структури `Transaction`:
 
 ```text
+Transaction {
+    PublicHeader {
+        protocol_version:           u16
+        network_id:                 u32
+        tx_id:                      DocumentId        // хеш канонічних полів PublicHeader (крім tx_id)
+        currency_id:                CurrencyId
+        issuer_gateway_id:          GatewayId
+        inputs:                     List<UtxoRef>     // відсортовано й унікально: (prev_tx_id, prev_out_idx)
+        output_commitments:         List<OutputCommit>// фіксований порядок: output_index = 0, 1, ...
+        private_payload_commitment: Digest            // прив'язка до FinancialProofs || personal_details_hash
+    }
+    InputAuthorizations: List<{
+        input_index:                u32
+        spend_pubkey:               PublicKey
+        lock_salt:                  Optional<Bytes32> // лише для статичного режиму блокування
+        signature:                  Signature         // один підпис над PublicHeader: авторизує витрату й цілісність чека
+    }>
+    PrivatePayload {
+        financial_proofs: {                           // передається наступним власникам для перевірки графа
+            input_amounts:          List<U256>
+            output_amounts:         List<U256>        // суворо > 0; U256 checked_add без переповнення
+            value_salts:            List<Bytes32>
+            lock_salts:             List<Bytes32>
+            invoice_ref:            Optional<DocumentId>
+        }
+        personal_details: {                           // залишається лише між безпосередніми сторонами
+            recipient_address:      WalletAddress
+            memo:                   Optional<String>
+            invoice_line_items:     Optional<Bytes>
+        }                                             // наступні власники отримують лише personal_details_hash
+    }
+}
+
+// PublicSpendProof не створює окремого підпису, а перевикористовує існуючі поля Transaction
+PublicSpendProof {
+    public_header:        Transaction.PublicHeader
+    input_authorization:  Transaction.InputAuthorizations[i]
+}
+
 PaymentContactCard {
     protocol_version:       u16
     wallet_address:         WalletAddress
     encryption_key_binding: SignedEncryptionKeyBinding // підписаний власником ключ конфіденційного обміну
-    onetime_spend_pubkey:   Optional<PublicKey>        // одноразовий ключ для підвищеної приватності UTXO
+    onetime_spend_pubkey:   Optional<PublicKey>        // одноразовий ключ; заборонено повторне використання після отримання
     valid_until_ms:         u64
     owner_signature:        Signature
 }
@@ -269,7 +319,7 @@ Invoice {
     encryption_key_binding: Optional<SignedEncryptionKeyBinding>
     onetime_spend_pubkey:   Optional<PublicKey>
     currency_id:            CurrencyId
-    amount:                 U256
+    amount:                 U256              // суворо > 0
     accepted_gateways:      List<GatewayId>   // порожній список = на розсуд політики гаманця
     require_full_bundle:    bool              // вимога самодостатнього пакета історії
     created_at_ms:          u64
@@ -337,12 +387,13 @@ sequenceDiagram
     Val-->>User: 7. Підписаний AuditReport (перевірка підпису, quote_id, платежу та disclosure_commitment)
 ```
 
-### 8.5. Атомарність локального гаманця та псевдокод
+### 8.5. Атомарність локального гаманця, багатопристроєвість та псевдокод
 
 Критичною умовою запобігання випадковим подвійним витратам при збоях є **атомарна фіксація витрати UTXO та нових документів у локальній БД ДО будь-якої передачі чека отримувачу або в P2P-мережу**:
 
 ```text
 function create_autonomous_payment(wallet, recipient_target, currency_id, target_amount, invoice_opt):
+    assert target_amount > 0
     db_tx = wallet.local_db.begin_serializable_tx()
     try:
         (bundle, _delivery_id) = build_and_commit_payment_in_tx(
@@ -353,25 +404,28 @@ function create_autonomous_payment(wallet, recipient_target, currency_id, target
         db_tx.rollback()
         throw err
 
-    // При збої після COMMIT черга повторює доставку вже збереженого документа,
-    // а НЕ створює нову транзакцію на ті самі UTXO
     dispatch_pending_deliveries_and_outbox(wallet)
     return bundle
 
 
 function build_and_commit_payment_in_tx(wallet, db_tx, recipient_target, currency_id, target_amount, invoice_opt):
-    recipient_address = resolve_wallet_address(recipient_target) // WalletAddress, Invoice або PaymentContactCard
+    recipient_address = resolve_wallet_address(recipient_target)
     if invoice_opt != null:
         assert verify_signature(invoice_opt) == true
         assert now_ms() <= invoice_opt.expires_at_ms
+        assert invoice_opt.payee_address == recipient_address
+        assert invoice_opt.currency_id == currency_id
+        assert invoice_opt.amount == target_amount
         allowed_gateways = invoice_opt.accepted_gateways
     else:
         allowed_gateways = wallet.default_accepted_gateways(currency_id)
 
-    selected_utxos = db_tx.select_spendable_utxos(currency_id, allowed_gateways, target_amount)
-    assert sum(selected_utxos) >= target_amount
+    // Одноразовий SpendKey із контактної картки/інвойсу не використовується повторно після споживання
+    recipient_auth = resolve_output_auth(recipient_target, db_tx)
 
-    // Групування строго за issuer_gateway_id, щоб не змішувати зобов'язання різних шлюзів
+    selected_utxos = db_tx.select_spendable_utxos(currency_id, allowed_gateways, target_amount)
+    assert checked_sum_u256(selected_utxos) >= target_amount
+
     grouped_inputs = group_by(selected_utxos, u -> u.issuer_gateway_id)
     documents = []
     change_utxos = []
@@ -380,36 +434,41 @@ function build_and_commit_payment_in_tx(wallet, db_tx, recipient_target, currenc
     remaining_needed = target_amount
 
     for (gateway_id, inputs) in grouped_inputs:
-        allocated = min(sum(inputs), remaining_needed)
+        input_sum = checked_sum_u256(inputs)
+        allocated = min(input_sum, remaining_needed)
         if allocated == 0:
             continue
-        remaining_needed -= allocated
-        change = sum(inputs) - allocated
+        remaining_needed = checked_sub_u256(remaining_needed, allocated)
+        change = checked_sub_u256(input_sum, allocated)
 
-        tx = build_transition(
+        // Заборона нульових виходів і переповнень U256; один підпис на вхід у InputAuthorizations
+        outputs = [ output(recipient_auth, allocated, invoice_id = invoice_opt?.invoice_id) ]
+        if change > 0:
+            outputs.append(output(wallet.fresh_change_spend_key(), change))
+
+        tx = build_and_sign_transaction(
             currency_id = currency_id,
             issuer_gateway_id = gateway_id,
-            inputs = inputs,
-            outputs = [
-                output(recipient_address, allocated, invoice_id = invoice_opt?.invoice_id),
-                if change > 0 then output(wallet.own_address, change)
-            ]
+            inputs = sort_unique_inputs(inputs),
+            outputs = outputs,
+            personal_details = build_personal_details(recipient_address, invoice_opt)
         )
-        signed_doc = wallet.sign_document(tx)
-        spend_proof = wallet.sign_public_spend_proof(inputs, signed_doc.id)
 
-        // Шифрування через ключ із PaymentContactCard/Invoice/кешу або офлайн-режим (див. POST_QUANTUM_PLAN.md)
-        documents.append(package_for_recipient(signed_doc, recipient_target))
+        // PublicSpendProof формується БЕЗ створення нового підпису (перевикористовує tx.InputAuthorizations)
+        spend_proofs = extract_public_spend_proofs(tx.public_header, tx.input_authorizations)
+
+        documents.append(package_for_recipient(tx, recipient_target))
         if change > 0:
-            change_utxos.append(signed_doc.change_output())
-        public_spend_proofs.append(spend_proof)
+            change_utxos.append(tx.change_output())
+        public_spend_proofs.extend(spend_proofs)
         actually_spent_utxos.extend(inputs)
 
     assert remaining_needed == 0
 
     bundle = PaymentBundle(
         documents = documents,
-        provenance_graph = db_tx.collect_required_ancestors(actually_spent_utxos),
+        // Передаються лише FinancialProofs попередніх ланок + personal_details_hash (без чужих мемо)
+        provenance_graph = db_tx.collect_financial_proofs_ancestors(actually_spent_utxos),
         network_fee = 0
     )
 
@@ -424,61 +483,84 @@ function build_and_commit_payment_in_tx(wallet, db_tx, recipient_target, currenc
     return (bundle, delivery_id)
 
 
-function request_paid_audit(wallet, target_payment_id, validator_peer, audit_scope):
-    // 1. Відновлення вже оплаченого замовлення при збої між оплатою та отриманням звіту
-    existing = wallet.local_db.find_active_audit_order(target_payment_id, validator_peer, audit_scope)
-    if existing != null:
-        if existing.report != null:
-            return existing.report
-        report = p2p_request_idempotent(validator_peer, existing.audit_request)
-        return finalize_audit_order(wallet, existing, report)
+function verify_received_invoice_payment(invoice, payment_bundle):
+    assert verify_signature(invoice) == true
+    assert invoice.amount > 0
+    matched_sum = 0
+    for doc in payment_bundle.documents:
+        assert doc.public_header.currency_id == invoice.currency_id
+        if length(invoice.accepted_gateways) > 0:
+            assert doc.public_header.issuer_gateway_id in invoice.accepted_gateways
+        for out in doc.outputs_for(invoice.payee_address):
+            if out.invoice_ref == invoice.invoice_id:
+                assert out.amount > 0
+                matched_sum = checked_add_u256(matched_sum, out.amount)
+    assert matched_sum >= invoice.amount
+    return true
 
+
+function request_paid_audit(wallet, target_payment_id, validator_peer, audit_scope, allow_new_audit_opt):
     quote = p2p_request(validator_peer, GetAuditQuote(target_payment_id, audit_scope))
     assert verify_signature(quote) == true
     assert quote.target_payment_id == target_payment_id
     assert quote.target_scope == audit_scope
     assert now_ms() <= quote.valid_until_ms
 
-    // 2. Оплата і запит аудиту фіксуються в ОДНІЙ атомарній транзакції локальної БД
+    // Паралельне замовлення та відновлення перевіряються ВСЕРЕДИНІ серіалізованої db_tx (з UNIQUE індексом БД)
     db_tx = wallet.local_db.begin_serializable_tx()
+    order = null
+    need_dispatch = false
     try:
-        (fee_payment, _deliv) = build_and_commit_payment_in_tx(
-            wallet = wallet,
-            db_tx = db_tx,
-            recipient_target = quote.service_fee_invoice,
-            currency_id = quote.service_fee_invoice.currency_id,
-            target_amount = quote.service_fee_invoice.amount,
-            invoice_opt = quote.service_fee_invoice
-        )
+        existing = db_tx.find_pending_audit_order(target_payment_id, validator_peer, audit_scope)
+        if existing != null:
+            order = existing
+        else:
+            if not allow_new_audit_opt:
+                completed = db_tx.find_completed_audit(target_payment_id, validator_peer, audit_scope)
+                if completed != null:
+                    db_tx.rollback()
+                    return completed.report
 
-        disclosure = build_selective_disclosure(
-            payment_id = target_payment_id,
-            include_ancestors = (audit_scope == FULL_UNFINALIZED_GRAPH),
-            encrypt_for = quote.validator_address
-        )
-        expected_commitment = compute_digest(disclosure)
+            (fee_payment, _deliv) = build_and_commit_payment_in_tx(
+                wallet = wallet,
+                db_tx = db_tx,
+                recipient_target = quote.service_fee_invoice,
+                currency_id = quote.service_fee_invoice.currency_id,
+                target_amount = quote.service_fee_invoice.amount,
+                invoice_opt = quote.service_fee_invoice
+            )
 
-        req = AuditRequest(
-            request_id = deterministic_request_id(quote.quote_id, target_payment_id),
-            quote_id = quote.quote_id,
-            target_payment_id = target_payment_id,
-            disclosure_package = disclosure,
-            disclosure_commitment = expected_commitment,
-            fee_payment = fee_payment
-        )
+            (disclosure, expected_commitment) = build_selective_disclosure(
+                payment_id = target_payment_id,
+                include_ancestors = (audit_scope == FULL_UNFINALIZED_GRAPH),
+                encrypt_for = quote.validator_address
+            )
 
-        order = db_tx.save_audit_order(
-            quote = quote,
-            audit_request = req,
-            fee_payment_id = fee_payment.id,
-            status = "PAID_PENDING_REPORT"
-        )
+            req = AuditRequest(
+                request_id = deterministic_request_id(quote.quote_id, target_payment_id),
+                quote_id = quote.quote_id,
+                target_payment_id = target_payment_id,
+                disclosure_package = disclosure,
+                disclosure_commitment = expected_commitment,
+                fee_payment = fee_payment
+            )
+
+            // UNIQUE(target_payment_id, validator_address, audit_scope) WHERE status = 'PAID_PENDING_REPORT'
+            order = db_tx.save_audit_order(
+                quote = quote,
+                audit_request = req,
+                fee_payment_id = fee_payment.id,
+                status = "PAID_PENDING_REPORT"
+            )
+            need_dispatch = true
         db_tx.commit()
     catch err:
         db_tx.rollback()
         throw err
 
-    dispatch_pending_deliveries_and_outbox(wallet)
+    if need_dispatch:
+        dispatch_pending_deliveries_and_outbox(wallet)
+
     report = p2p_request_idempotent(validator_peer, order.audit_request)
     return finalize_audit_order(wallet, order, report)
 
@@ -493,10 +575,20 @@ function finalize_audit_order(wallet, order, report):
     return report
 ```
 
-#### Залишкові ризики керування локальним станом
-Локальна ACID-транзакція БД виключає випадковий збій на одному пристрої, але сама собою не вирішує двох сценаріїв, які потребують додаткової синхронізації:
-1. **Відновлення застарілої резервної копії:** старий бекап містить уже витрачені пізніше UTXO; після відновлення гаманець зобов’язаний звірити свої UTXO з публічними доказами витрат у P2P-мережі, валідаторів і шлюзів перед новим витрачанням.
-2. **Одночасне використання одного гаманця на кількох пристроях:** без координації чи розділених робочих виходів (окремих UTXO/субрахунків на пристрій) два пристрої можуть незалежно вибрати один і той самий UTXO.
+#### Багатопристроєве використання гаманця та межі синхронізації стану
+Для роботи на кількох пристроях під єдиною ідентичністю (`RootIdentity`) кожен пристрій отримує **незалежні ключі витрачання та власні призначені виходи (`AssignedUTXOs`)** без центрального сервера координації:
+
+```text
+Wallet
++-- RootIdentity
++-- Desktop    -> DeviceSpendKeys + AssignedUTXOs
++-- Smartphone -> DeviceSpendKeys + AssignedUTXOs
++-- Tablet     -> DeviceSpendKeys + AssignedUTXOs
+```
+
+- Кожен пристрій автономно й атомарно витрачає лише свої `AssignedUTXOs`; перекази між власними пристроями виконуються як звичайні безкомісійні транзакції, а інтерфейс може показувати зведений баланс станом на останню синхронізацію.
+- **Спільне автономне витрачання одних і тих самих UTXO на кількох пристроях без ризику подвійної витрати неможливе.**
+- Мережева звірка після відновлення застарілої резервної копії зменшує ризик повторної витрати, але **не гарантує відсутності ще не опублікованих транзакцій**.
 
 ---
 
